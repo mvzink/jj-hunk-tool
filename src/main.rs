@@ -282,6 +282,12 @@ fn run() -> Result<()> {
             if parallel {
                 hit!(ApplySplitParallel);
             }
+            // Distinct from `apply/split`: the split path reached through inline
+            // line ranges, so a test can prove it drove the sliced payload rather
+            // than just the whole-hunk one.
+            if specs.iter().any(|(_, _, ranges)| !ranges.is_empty()) {
+                hit!(ApplySplitLineRanges);
+            }
             tool::split_hunks(
                 &specs,
                 Some(&revision),

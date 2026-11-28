@@ -206,7 +206,7 @@ HEGEL_DEFAULT_PROFILE=soak cargo nextest run --test properties  # 2000-case soak
 suite: **32 s at 32 cases per property** and **3 min 8 s at 200** (nextest runs
 the test binaries in parallel; per case a property costs one `jj git init`, one
 or two commits and a handful of tool invocations, so the dominant cost is
-subprocesses, not generation — 19 properties now, and the payload properties pay
+subprocesses, not generation — 20 properties now, and the payload properties pay
 for a second applier per applied payload).
 
 The properties live in `tests/properties.rs` (non-UTF-8 diff handling, issue #1),
@@ -220,6 +220,14 @@ with GNU patch as well, requiring the two to agree
 (`harness::apply_patch_to_copy_with_both`). The properties also assert that every
 payload they generate passes the tool's own validator
 (`every_generated_payload_passes_the_validator`).
+
+The apply modes each get a real end-to-end property: the split path runs
+through the actual `jj split --tool` protocol against a scratch repository,
+and the new `split_with_inline_ranges_moves_exactly_the_selected_lines` drives
+`split <id>:start-end` that way — asserting the split-off commit holds the base
+file with exactly the named lines' changes applied, the working copy keeps the
+head content, and the printed payload both passes the validator and applies
+through both appliers (the differential oracle).
 
 ## Coverage markers
 
@@ -278,7 +286,8 @@ landed with the two incidental defects, so the marker is now part of `REQUIRED`.
 | `patch/whole_hunk`, `patch/reverse` | `tool::build_combined_patch` | the two payload branches |
 | `patch/supported_hunk` | `diff::require_supported`, success | a hunk that can be moved |
 | `apply/patch_only` | `main`, `patch` command | the read-only payload path |
-| `apply/split`, `apply/split_parallel`, `apply/squash`, `apply/diffedit`, `apply/restore` | `main`, one per command | each apply mode was invoked |
+| `apply/split`, `apply/squash`, `apply/diffedit`, `apply/restore` | `main`, one per command | each apply mode was invoked |
+| `apply/split_parallel`, `apply/split_line_ranges` | `main`, `split` command | the split path invoked — parallel and inline line ranges respectively |
 | `apply/absorb_dry_run`, `apply/absorb_execute` | `tool::absorb_hunks` | absorb planned, then wrote |
 | `apply/jj_tool`, `apply/jj_tool_reverse` | `tool::jj_tool_apply` | the `--tool` protocol applied a payload with `git apply`, forward and reverse |
 | `absorb/matched_change`, `absorb/matched_file`, `absorb/ambiguous`, `absorb/no_overlap` | `tool::absorb_hunks` routing | each reachable routing decision |

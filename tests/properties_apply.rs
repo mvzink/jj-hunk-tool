@@ -568,6 +568,199 @@ fn inline_ranges_slice_hunks_faithfully(tc: TestCase) {
     }
 }
 
+/// Property — `split` with inline line ranges moves exactly what the ranges asked for.
+///
+/// The end-to-end counterpart to `inline_ranges_slice_hunks_faithfully`: that
+/// property inspects the printed payload, this one drives the real `split`
+/// command — hunk selection through the actual `jj split --tool` protocol, the
+/// payload builder and `git apply` — and asserts the split-off commit (`@-`)
+/// holds the base file with exactly the selected lines changed, while the working
+/// copy (`@`) keeps the remainder. The generated payload is also checked
+/// against the differential oracle (both appliers must apply it, and produce the
+/// same bytes as the split commit) and to the balanced-context invariant the
+/// builder exists to uphold: at most `CONTEXT_CEILING` context lines on each
+/// side of the changes, within one line of each other. This is the end-to-end
+/// pin for issue #7: a sliced range routinely turns unselected removals into
+/// context, which used to produce six-or-more leading context lines that GNU
+/// patch rejected.
+///
+/// Kills: split paths that apply the wrong slice (over- or under-selection),
+/// that drop the unselected changes from the working copy, that produce a
+/// payload only one applier can read, and any change that silently stops this
+/// path from being exercised at all.
+#[hegel::test]
+fn split_with_inline_ranges_moves_exactly_the_selected_lines(tc: TestCase) {
+    // One file, one hunk with several change lines, so a range over the hunk's
+    // body lines can isolate a proper subset of the changes.
+    let replaced: usize = tc.draw(gs::integers::<usize>().min_value(2).max_value(4));
+    // A contiguous run of replaced lines: head[4..4+replaced] is drawn over the
+    // base's lines 4..4+replaced (1-based 5..5+replaced).
+    let base: Vec<String> = (0..12).map(|index| format!("l{index:03}")).collect();
+    let mut head = base.clone();
+    for offset in 0..replaced {
+        head[4 + offset] = format!("changed-{offset}");
+    }
+    let path = "ranged.txt".to_string();
+    let repo = Repo::init();
+    repo.write(&path, format!("{}\n", base.join("\n")).as_bytes());
+    repo.jj(&["commit", "-m", "base"]);
+    repo.write(&path, format!("{}\n", head.join("\n")).as_bytes());
+
+    let raw = repo.jj(&["diff", "--git", "-r", "@"]);
+    let section = section_for(&raw, &path).expect("file changes");
+    let blocks = hunk_blocks(section);
+    assert_eq!(blocks.len(), 1, "the region must be a single hunk");
+    let (_, body) = &blocks[0];
+    let listed = repo.tool_ok(&["hunks", "--file", &path]);
+    let reported = parse_hunks(&listed.stdout, std::slice::from_ref(&path));
+    assert_eq!(reported.len(), 1);
+    let id = reported[0].id.clone();
+
+    // The hunk's change lines (the `+` rows of its body, 1-based body index).
+    let change_lines: Vec<usize> = body
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.starts_with('+') && !line.starts_with("+++"))
+        .map(|(index, _)| index + 1)
+        .collect();
+    assert_eq!(
+        change_lines.len(),
+        replaced,
+        "each replaced line must appear exactly once as a change in the hunk"
+    );
+
+    // Draw a range over the hunk's change lines (`first` onward, `count` of
+    // them). The whole region may be selected too — the empty-remainder case
+    // is a valid split and is checked for the same invariants.
+    let first = tc.draw(gs::integers::<usize>().min_value(0).max_value(replaced - 1));
+    let remaining = replaced - first;
+    let count = tc.draw(gs::integers::<usize>().min_value(1).max_value(remaining));
+    let start = change_lines[first];
+    let end = change_lines[first + count - 1];
+    let spec = format!("{id}:{start}-{end}");
+    tc.note(&format!(
+        "hunk body {} lines, selecting :{start}-{end} of the {replaced} change lines",
+        body.len()
+    ));
+
+    // The selected change lines, identified by head line index: the hunk's
+    // `+` rows, 1-based body index, map 1:1 onto the head lines of the region.
+    let selected_offsets: Vec<usize> = (first..first + count).collect();
+
+    // --- The printed payload, inspected before the split ------------------------
+    // The `patch` command prints the same payload `split` hands to the applier,
+    // so it is the natural place to inspect it; after the split the hunk is gone.
+    let printed = repo.tool_ok(&["patch", &spec]);
+    assert!(
+        !printed.stdout.is_empty(),
+        "the sliced payload is empty, so nothing can be asserted about it"
+    );
+    jj_hunk_tool::validate::validate_patch(&printed.stdout).unwrap_or_else(|error| {
+        panic!(
+            "the printed payload failed the generator-side validator: {error}\n--- payload ---\n{}",
+            printed.stdout
+        )
+    });
+
+    // The balanced-context invariant, asserted directly on the payload: the
+    // builder balances context so neither side exceeds the ceiling (`jj` emits
+    // three) and the two sides stay within one line of each other.
+    let sliced_blocks = hunk_blocks(printed.stdout.as_bytes());
+    assert_eq!(
+        sliced_blocks.len(),
+        1,
+        "a range selection is still one hunk:\n{}",
+        printed.stdout
+    );
+    let (_, sliced_body) = &sliced_blocks[0];
+    let core: Vec<&String> = sliced_body
+        .iter()
+        .filter(|line| !line.starts_with('\\'))
+        .collect();
+    let leading = core.iter().take_while(|line| line.starts_with(' ')).count();
+    let trailing = core
+        .iter()
+        .rev()
+        .take_while(|line| line.starts_with(' '))
+        .count();
+    assert!(
+        leading <= jj_hunk_tool::validate::CONTEXT_CEILING
+            && trailing <= jj_hunk_tool::validate::CONTEXT_CEILING,
+        "the payload overruns the context ceiling: {} before, {} after\n--- payload ---\n{}",
+        leading,
+        trailing,
+        printed.stdout
+    );
+    assert!(
+        leading.abs_diff(trailing) <= 1,
+        "the payload's context sides are unbalanced: {} before, {} after\n--- payload ---\n{}",
+        leading,
+        trailing,
+        printed.stdout
+    );
+
+    // The payload's applied bytes: the differential oracle applies it with both
+    // `git apply` and GNU patch, and requires them to agree.
+    let applied = apply_patch_to_copy_with_both(
+        &path,
+        format!("{}\n", base.join("\n")).as_bytes(),
+        &printed.stdout,
+    );
+
+    // --- The end-to-end split -------------------------------------------------
+    let split = repo.tool_ok(&["split", &spec, "-m", "property split"]);
+    let mut markers = Markers::new();
+    markers.add(&split);
+    markers.require(
+        &[
+            "apply/split",
+            "apply/split_line_ranges",
+            "apply/jj_tool",
+            "select/line_ranges",
+            "patch/supported_hunk",
+        ],
+        "splitting with inline line ranges",
+    );
+
+    // The specific head lines the range named: the selected additions must be in
+    // the split-off commit, the unselected ones must not be.
+    let parent = String::from_utf8(repo.jj_file("@-", &path)).expect("split-off commit is UTF-8");
+    for offset in &selected_offsets {
+        let line = &head[4 + offset];
+        assert!(
+            parent.contains(line),
+            "the split-off commit does not hold the selected change {line:?}:\n{parent}"
+        );
+    }
+    for offset in 0..replaced {
+        if !selected_offsets.contains(&offset) {
+            let line = &head[4 + offset];
+            assert!(
+                !parent.contains(line),
+                "the split-off commit holds the unselected change {line:?}:\n{parent}"
+            );
+        }
+    }
+
+    // The working copy holds the full head content (the unselected changes stay
+    // visible as the remaining hunks), which is why a split that over-applies
+    // the working copy fails here rather than silently.
+    assert_eq!(
+        repo.jj_file("@", &path),
+        format!("{}\n", head.join("\n")).into_bytes(),
+        "the working copy lost content it should still hold for {path}"
+    );
+
+    // The split commit must hold exactly what the payload produces: the printed
+    // payload is what `split` hands the real applier, and the differential
+    // oracle applies it with both `git apply` and GNU patch.
+    assert_eq!(
+        repo.jj_file("@-", &path),
+        applied,
+        "the split commit and the differential oracle disagree for {path}"
+    );
+}
+
 /// Property — `split` moves exactly the selected hunks into a new parent commit.
 ///
 /// After splitting a proper subset of the hunks, the split-off commit (`@-`)
