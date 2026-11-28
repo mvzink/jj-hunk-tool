@@ -128,6 +128,7 @@ marker_set! {
     ApplyPatchOnly => "apply/patch_only",
     ApplySplit => "apply/split",
     ApplySplitParallel => "apply/split_parallel",
+    ApplySplitLineRanges => "apply/split_line_ranges",
     ApplySquash => "apply/squash",
     ApplyDiffedit => "apply/diffedit",
     ApplyRestore => "apply/restore",
@@ -228,6 +229,9 @@ pub const REQUIRED: &[Marker] = &[
     Marker::ApplyPatchOnly,
     Marker::ApplySplit,
     Marker::ApplySplitParallel,
+    // Distinct from `apply/split`: the split path reached through inline line
+    // ranges, which the apply modes otherwise share one marker for.
+    Marker::ApplySplitLineRanges,
     Marker::ApplySquash,
     Marker::ApplyDiffedit,
     Marker::ApplyRestore,

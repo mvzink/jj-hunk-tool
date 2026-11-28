@@ -254,6 +254,21 @@ fn apply_modes(markers: &mut Markers) {
     let ids = ids_for(&repo, "f.txt");
     markers.add(&repo.tool_ok(&["split", &ids[0], "-m", "split"]));
 
+    // split with inline line ranges: the first hunk's two change lines, 2-3
+    // in the body listing. This is the marker-bearing end-to-end path for
+    // `split <id>:start-end`, not just the whole-hunk one.
+    let repo = changed_repo(&[(1, "A"), (9, "B")]);
+    let ids = ids_for(&repo, "f.txt");
+    let spec = format!("{}:2-3", ids[0]);
+    let split_run = repo.tool_ok(&["split", &spec, "-m", "split-range"]);
+    markers.add(&split_run);
+    assert!(
+        split_run
+            .markers
+            .contains(&"apply/split_line_ranges".to_string()),
+        "splitting with inline ranges must reach the split-line-ranges marker"
+    );
+
     // split --parallel
     let repo = changed_repo(&[(1, "A"), (9, "B")]);
     let ids = ids_for(&repo, "f.txt");
